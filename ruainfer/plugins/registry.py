@@ -20,6 +20,7 @@ from ruainfer.plugins.base import EndpointPlugin, PluginNotFoundError
 from ruainfer.plugins.blackwell_megakernel import BlackwellMegakernelPlugin
 from ruainfer.plugins.hopper_fused import HopperFusedPlugin
 from ruainfer.plugins.molmo_point_ngram import MolmoPointNgramPlugin
+from ruainfer.plugins.vllm_video_compat import VllmVideoCompatPlugin
 
 _PLUGIN_REGISTRY: dict[str, EndpointPlugin] = {}
 
@@ -71,3 +72,4 @@ def list_plugins() -> list[str]:
 register_plugin(BlackwellMegakernelPlugin())
 register_plugin(HopperFusedPlugin())
 register_plugin(MolmoPointNgramPlugin())
+register_plugin(VllmVideoCompatPlugin())

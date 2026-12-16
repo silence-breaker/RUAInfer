@@ -43,6 +43,8 @@ def ensure_cuda_toolkit_on_env() -> str | None:
         else:
             cuda_home = None
             for candidate in (
+                "/usr/local/cuda-13.0",
+                "/usr/local/cuda-13",
                 "/usr/local/cuda-12.8",
                 "/usr/local/cuda-12",
                 "/usr/local/cuda",
@@ -61,6 +63,45 @@ def ensure_cuda_toolkit_on_env() -> str | None:
     return cuda_home
 
 
+def resolve_hopper_cuda_cflags(
+    cap: tuple[int, int],
+    *,
+    cuda_version: str | None = None,
+    cuda_home: str | None = None,
+    nvcc_prepend_flags: str = "",
+) -> list[str]:
+    """Build NVCC flags for SM90a Hopper and CUDA 13+ CCCL compatibility."""
+    arch_flag = (
+        "-gencode=arch=compute_90a,code=sm_90a"
+        if cap[0] >= 9
+        else f"-gencode=arch=compute_{cap[0]}{cap[1]},code=sm_{cap[0]}{cap[1]}"
+    )
+    cflags = [
+        "-O3",
+        "--expt-relaxed-constexpr",
+        "--expt-extended-lambda",
+        "-lineinfo",
+        "-DNDEBUG",
+        arch_flag,
+    ]
+    if cap[0] >= 9:
+        cflags.append("-DHOPPER_SM90_ENABLED=1")
+    is_cuda13_plus = False
+    if cuda_version:
+        try:
+            is_cuda13_plus = int(str(cuda_version).split(".", 1)[0]) >= 13
+        except ValueError:
+            is_cuda13_plus = False
+    if not is_cuda13_plus and cuda_home and "cuda-13" in cuda_home:
+        is_cuda13_plus = True
+    if (
+        is_cuda13_plus
+        and "-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK" not in nvcc_prepend_flags
+    ):
+        cflags.append("-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK")
+    return cflags
+
+
 def load_hopper_ops() -> Any:
     """Compile (once, cached in TORCH_EXTENSIONS_DIR) and load ``h100_qwen38_ops``."""
     global _LOADED_MOD
@@ -73,7 +114,7 @@ def load_hopper_ops() -> Any:
         import torch
         from torch.utils.cpp_extension import load
 
-        ensure_cuda_toolkit_on_env()
+        cuda_home = ensure_cuda_toolkit_on_env()
         csrc = Path(__file__).resolve().parent / "csrc" / "hopper_qwen38_ops.cu"
         if not csrc.is_file():
             raise FileNotFoundError(f"Missing Hopper CUDA source: {csrc}")
@@ -81,21 +122,16 @@ def load_hopper_ops() -> Any:
         cap = (
             torch.cuda.get_device_capability() if torch.cuda.is_available() else (9, 0)
         )
-        arch_flag = (
-            "-gencode=arch=compute_90a,code=sm_90a"
-            if cap[0] >= 9
-            else f"-gencode=arch=compute_{cap[0]}{cap[1]},code=sm_{cap[0]}{cap[1]}"
+        extra_cuda_cflags = resolve_hopper_cuda_cflags(
+            cap,
+            cuda_version=getattr(torch.version, "cuda", None),
+            cuda_home=cuda_home,
+            nvcc_prepend_flags=os.environ.get("NVCC_PREPEND_FLAGS", ""),
         )
-        extra_cuda_cflags = [
-            "-O3",
-            "--expt-relaxed-constexpr",
-            "--expt-extended-lambda",
-            "-lineinfo",
-            "-DNDEBUG",
-            arch_flag,
-        ]
-        if cap[0] >= 9:
-            extra_cuda_cflags.append("-DHOPPER_SM90_ENABLED=1")
+        arch_flag = next(
+            (f for f in extra_cuda_cflags if f.startswith("-gencode=")),
+            "-gencode=arch=compute_90a,code=sm_90a",
+        )
 
         ext_dir = os.environ.get("TORCH_EXTENSIONS_DIR")
         if ext_dir:

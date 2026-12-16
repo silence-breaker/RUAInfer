@@ -71,6 +71,7 @@ def test_plugin_registry_builtins() -> None:
         "blackwell_megakernel",
         "hopper_fused",
         "molmo_point_ngram",
+        "vllm_video_compat",
     ]
     assert has_plugin("blackwell_megakernel")
     assert not has_plugin("nonexistent_plugin")
@@ -413,3 +414,55 @@ def test_runtime_probe_custom_python_exe_and_cuda_visible_devices(
         env={"CUDA_VISIBLE_DEVICES": "2"},
     )
     get_plugin("blackwell_megakernel").preflight_check(ep_gpu2, probe=gpu_probe)
+
+
+def test_vllm_video_compat_and_hopper_cuda13_cflags() -> None:
+    """vllm_video_compat patches validate_inputs safely and sm90 adds CUDA 13 flag."""
+    from ruainfer.engines.kernels.sm90_hopper.cuda_extension import (
+        resolve_hopper_cuda_cflags,
+    )
+    from ruainfer.engines.vllm.compat.sitecustomize import (
+        install_vllm_video_compat_guard,
+    )
+
+    cfg = load_config_dict(
+        {
+            "name": "vcomp",
+            "endpoints": {
+                "planner": {
+                    "backend": "vllm",
+                    "model": "RLinf/Lento-1.0",
+                    "port": 26793,
+                    "plugins": ["vllm_video_compat"],
+                }
+            },
+            "roles": {"planner": "planner"},
+        }
+    )
+    plan = build_deployment_plan(cfg)
+    assert plan.endpoints["planner"].applied_plugins == ["vllm_video_compat"]
+    assert "compat" in plan.endpoints["planner"].env["PYTHONPATH"]
+
+    class _FakeMod:
+        class ProcessorMixin:
+            video_token = "<|video_pad|>"
+
+            def __init__(self) -> None:
+                self.seen: list[object] = []
+
+            def validate_inputs(self, images=None, text=None, videos=None, **kwargs):
+                del images, kwargs
+                if videos is None and "<|video_pad|>" in str(text):
+                    raise ValueError("video_pad without videos")
+                self.seen.append(text)
+                return True
+
+    assert install_vllm_video_compat_guard(_FakeMod) is True
+    inst = _FakeMod.ProcessorMixin()
+    assert inst.validate_inputs(text=["a<|video_pad|>b"], videos=None) is True
+    assert inst.validate_inputs(None, "c<|video_pad|>d", None) is True
+    assert inst.seen == [["ab"], "cd"]
+
+    flags13 = resolve_hopper_cuda_cflags((9, 0), cuda_version="13.0")
+    assert "-gencode=arch=compute_90a,code=sm_90a" in flags13
+    assert "-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK" in flags13

@@ -143,6 +143,8 @@ def test_gateway_port_override_collision_rejected() -> None:
         ("b300_1gpu.yaml", ["blackwell_megakernel"]),
         ("h100_8gpu.yaml", ["hopper_fused"]),
         ("a800_8gpu.yaml", []),
+        ("h20_4gpu.yaml", ["hopper_fused", "vllm_video_compat"]),
+        ("h20_8gpu.yaml", ["hopper_fused", "vllm_video_compat"]),
     ],
 )
 def test_lento_presets_load_and_build_valid_plans(
@@ -154,8 +156,12 @@ def test_lento_presets_load_and_build_valid_plans(
 
     cfg = load_config(preset_path)
     assert cfg.name == "lento"
-    assert set(cfg.roles) == {"planner", "observer", "grounder", "segmenter"}
-    assert cfg.roles["planner"].endpoint == cfg.roles["observer"].endpoint
+    assert {"planner", "observer", "grounder"}.issubset(set(cfg.roles))
+    if not filename.startswith("h20_"):
+        assert set(cfg.roles) == {"planner", "observer", "grounder", "segmenter"}
+        assert cfg.roles["planner"].endpoint == cfg.roles["observer"].endpoint
+    else:
+        assert "decider" in cfg.roles and cfg.gateway.proxy_openai_roles is True
 
     plan = build_deployment_plan(cfg, config_path=preset_path)
     assert plan.stack_name == "lento"
