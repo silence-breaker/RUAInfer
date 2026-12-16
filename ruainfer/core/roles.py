@@ -27,6 +27,8 @@ class ModelRole(str, Enum):
 
     PLANNER = "planner"
     OBSERVER = "observer"
+    DECIDER = "decider"
+    DUPLEX = "duplex"
     GROUNDER = "grounder"
     SEGMENTER = "segmenter"
     AM_ACTOR = "am_actor"
@@ -60,6 +62,8 @@ OPENAI_HTTP_ROLES: frozenset[ModelRole] = frozenset(
     {
         ModelRole.PLANNER,
         ModelRole.OBSERVER,
+        ModelRole.DECIDER,
+        ModelRole.DUPLEX,
     }
 )
 

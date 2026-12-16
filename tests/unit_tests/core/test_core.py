@@ -48,9 +48,18 @@ def test_lazy_top_level_exports() -> None:
 
 
 def test_model_role_exact_six_members_and_variants() -> None:
-    expected = {"planner", "observer", "grounder", "segmenter", "am_actor", "custom"}
+    expected = {
+        "planner",
+        "observer",
+        "decider",
+        "duplex",
+        "grounder",
+        "segmenter",
+        "am_actor",
+        "custom",
+    }
     assert {role.value for role in ModelRole} == expected
-    assert len(ModelRole) == 6
+    assert len(ModelRole) == 8
     assert {r.value for r in BUILTIN_ROLES} == {
         "planner",
         "observer",
@@ -64,6 +73,8 @@ def test_model_role_exact_six_members_and_variants() -> None:
     assert normalize_role_name("SEGMENTER.SAM3") == "segmenter.sam3"
     assert default_protocol_for_role(ModelRole.PLANNER) is RoleProtocol.OPENAI_HTTP
     assert default_protocol_for_role(ModelRole.OBSERVER) is RoleProtocol.OPENAI_HTTP
+    assert default_protocol_for_role(ModelRole.DECIDER) is RoleProtocol.OPENAI_HTTP
+    assert default_protocol_for_role(ModelRole.DUPLEX) is RoleProtocol.OPENAI_HTTP
     assert default_protocol_for_role(ModelRole.GROUNDER) is RoleProtocol.ROLE_RPC
     assert default_protocol_for_role("segmenter.sam3") is RoleProtocol.ROLE_RPC
     assert default_protocol_for_role(ModelRole.AM_ACTOR) is RoleProtocol.ROLE_RPC

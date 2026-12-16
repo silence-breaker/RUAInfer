@@ -31,9 +31,11 @@ from .image_io import (
 from .pipeline import IngressMediaPipeline, MediaFrame
 from .shm_store import (
     DEFAULT_SHM_MEDIA_ROOT,
+    MEDIA_REF_SCHEME,
     SHM_MEDIA_ROOT_ENV,
     SHM_URI_SCHEME,
     ShmFrameRef,
+    ShmMediaRef,
     ShmMediaStore,
     get_default_shm_store,
     is_shm_media_uri,
@@ -43,11 +45,13 @@ from .shm_store import (
 
 __all__ = [
     "DEFAULT_SHM_MEDIA_ROOT",
+    "MEDIA_REF_SCHEME",
     "IngressMediaPipeline",
     "MediaFrame",
     "SHM_MEDIA_ROOT_ENV",
     "SHM_URI_SCHEME",
     "ShmFrameRef",
+    "ShmMediaRef",
     "ShmMediaStore",
     "decode_bytes_to_rgb",
     "decode_image_bytes",
