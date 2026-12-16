@@ -16,8 +16,9 @@
 
 from __future__ import annotations
 
+import base64
 import urllib.parse
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -39,7 +40,7 @@ from ruainfer.core.roles import (
     normalize_role_name,
     parse_role,
 )
-from ruainfer.media.shm_store import ShmMediaStore
+from ruainfer.media.shm_store import ShmFrameRef, ShmMediaRef, ShmMediaStore
 from ruainfer.utils.rpc.rpc import DEFAULT_TIMEOUT_S, RpcClient, is_same_host_url
 
 
@@ -425,6 +426,13 @@ class RUAInferClient:
         return self.openai_base_url(ModelRole.PLANNER)
 
     @property
+    def decider_url(self) -> str | None:
+        """Return the OpenAI HTTP base URL for the ``decider`` role if configured."""
+        if not self.has_role(ModelRole.DECIDER):
+            return None
+        return self.openai_base_url(ModelRole.DECIDER)
+
+    @property
     def observer_url(self) -> str | None:
         """Return the OpenAI HTTP base URL for the ``observer`` role if configured."""
         if not self.has_role(ModelRole.OBSERVER):
@@ -450,6 +458,181 @@ class RUAInferClient:
     def custom(self) -> CustomRoleClient:
         """Return the ``CustomRoleClient`` for this stack."""
         return self._endpoints[ModelRole.CUSTOM.value]
+
+    def _require_gateway_url(self, method: str) -> str:
+        if not self._gateway_url:
+            raise ManifestError(
+                f"{method}() requires a gateway URL (connect via ruainfer.connect(...) or RUAInferClient.from_url(...))"
+            )
+        return self._gateway_url
+
+    def _cp_post(
+        self, path: str, payload: Mapping[str, Any], *, timeout_s: float
+    ) -> dict[str, Any]:
+        gw = self._require_gateway_url(path)
+        url = f"{gw}{path}"
+        same_host = is_same_host_url(url)
+        with httpx.Client(timeout=float(timeout_s), trust_env=not same_host) as client:
+            resp = client.post(url, json=dict(payload))
+            resp.raise_for_status()
+            data = resp.json()
+            return dict(data) if isinstance(data, Mapping) else {"ok": True}
+
+    def put_media(
+        self,
+        media_id: str,
+        raw_bytes: bytes,
+        *,
+        media_type: str = "video/mp4",
+        camera: str = "primary",
+        seq: int | None = None,
+        meta: Mapping[str, Any] | None = None,
+        timeout_s: float = 10.0,
+    ) -> dict[str, Any]:
+        """Upload raw video/image bytes to ``POST /v1/ruainfer/media``."""
+        pl: dict[str, Any] = {
+            "media_id": str(media_id),
+            "media_type": str(media_type),
+            "camera": str(camera),
+            "data_b64": base64.b64encode(bytes(raw_bytes)).decode("ascii"),
+        }
+        if seq is not None:
+            pl["seq"] = int(seq)
+        if meta:
+            pl["meta"] = dict(meta)
+        return self._cp_post("/v1/ruainfer/media", pl, timeout_s=timeout_s)
+
+    def put_observation(
+        self,
+        session_id: str,
+        frames: Sequence[Any] | Mapping[str, Any],
+        *,
+        observation_id: str | None = None,
+        seq: int | None = None,
+        state: Mapping[str, Any] | None = None,
+        timestamp_s: float | None = None,
+        timeout_s: float = 10.0,
+    ) -> dict[str, Any]:
+        """Stage a multi-camera observation payload via ``POST /v1/ruainfer/observations``."""
+
+        def _enc(val: Any) -> Any:
+            if isinstance(val, (bytes, bytearray, memoryview)):
+                return base64.b64encode(bytes(val)).decode("ascii")
+            return val
+
+        encoded_frames: Any
+        if isinstance(frames, Mapping):
+            encoded_frames = {str(k): _enc(v) for k, v in frames.items()}
+        else:
+            encoded_frames = [_enc(item) for item in frames]
+        pl: dict[str, Any] = {"session_id": str(session_id), "frames": encoded_frames}
+        if observation_id is not None:
+            pl["observation_id"] = str(observation_id)
+        if seq is not None:
+            pl["seq"] = int(seq)
+        if state is not None:
+            pl["state"] = dict(state)
+        if timestamp_s is not None:
+            pl["timestamp_s"] = float(timestamp_s)
+        return self._cp_post("/v1/ruainfer/observations", pl, timeout_s=timeout_s)
+
+    def decide(
+        self,
+        questions: Sequence[Mapping[str, Any]],
+        *,
+        text: str = "",
+        frame_refs: Sequence[str] = (),
+        video_refs: Sequence[str] = (),
+        images: Sequence[Any] = (),
+        videos: Sequence[Any] = (),
+        state: Mapping[str, Any] | None = None,
+        role: str = "decider",
+        timeout_s: float = 10.0,
+    ) -> dict[str, Any]:
+        """Run 1-token ``logprobs`` classification via ``POST /v1/ruainfer/decide``."""
+        frefs = [str(r) for r in frame_refs if r]
+        vrefs = [str(r) for r in video_refs if r]
+        imgs_b64: list[str] = []
+        vids_b64: list[str] = []
+        for item in images:
+            if isinstance(item, ShmFrameRef):
+                frefs.append(item.shm_uri)
+            elif isinstance(item, ShmMediaRef):
+                frefs.append(item.ruainfer_uri)
+            elif isinstance(item, (bytes, bytearray, memoryview)):
+                imgs_b64.append(base64.b64encode(bytes(item)).decode("ascii"))
+            elif isinstance(item, str) and item:
+                imgs_b64.append(item)
+        for item in videos:
+            if isinstance(item, ShmMediaRef):
+                vrefs.append(item.ruainfer_uri)
+            elif isinstance(item, (bytes, bytearray, memoryview)):
+                vids_b64.append(base64.b64encode(bytes(item)).decode("ascii"))
+            elif isinstance(item, str) and item:
+                vids_b64.append(item)
+        pl: dict[str, Any] = {
+            "questions": [dict(q) for q in questions],
+            "text": str(text),
+            "role": str(role),
+        }
+        if frefs:
+            pl["frame_refs"] = frefs
+        if vrefs:
+            pl["video_refs"] = vrefs
+        if imgs_b64:
+            pl["images_b64"] = imgs_b64
+        if vids_b64:
+            pl["videos_b64"] = vids_b64
+        if state is not None:
+            pl["state"] = dict(state)
+        return self._cp_post("/v1/ruainfer/decide", pl, timeout_s=timeout_s)
+
+    def abort_session(
+        self,
+        session_id: str,
+        *,
+        min_epoch: int | None = None,
+        roles: Sequence[str] | None = None,
+        timeout_s: float = 5.0,
+    ) -> dict[str, Any]:
+        """Advance control epoch fence and abort stale streams via ``POST /v1/ruainfer/sessions/{sid}/abort``."""
+        pl: dict[str, Any] = {}
+        if min_epoch is not None:
+            pl["min_epoch"] = int(min_epoch)
+        if roles is not None:
+            pl["roles"] = [str(r) for r in roles]
+        sid_q = urllib.parse.quote(str(session_id), safe="")
+        return self._cp_post(
+            f"/v1/ruainfer/sessions/{sid_q}/abort", pl, timeout_s=timeout_s
+        )
+
+    def evict_session(
+        self,
+        session_id: str | None = None,
+        *,
+        mode: str = "soft",
+        timeout_s: float = 5.0,
+    ) -> dict[str, Any]:
+        """Evict staged media and emit KV eviction telemetry on the gateway."""
+        pl: dict[str, Any] = {"mode": str(mode)}
+        if session_id:
+            pl["session_id"] = str(session_id)
+            sid_q = urllib.parse.quote(str(session_id), safe="")
+            return self._cp_post(
+                f"/v1/ruainfer/sessions/{sid_q}/evict", pl, timeout_s=timeout_s
+            )
+        return self._cp_post("/v1/ruainfer/evict", pl, timeout_s=timeout_s)
+
+    def metrics(self, *, timeout_s: float = 5.0) -> dict[str, Any]:
+        """Fetch live counters and latency summary from ``GET /v1/ruainfer/metrics``."""
+        gw = self._require_gateway_url("metrics")
+        url = f"{gw}/v1/ruainfer/metrics"
+        same_host = is_same_host_url(url)
+        with httpx.Client(timeout=float(timeout_s), trust_env=not same_host) as client:
+            resp = client.get(url)
+            resp.raise_for_status()
+            data = resp.json()
+            return dict(data) if isinstance(data, Mapping) else {}
 
     def stop(
         self,

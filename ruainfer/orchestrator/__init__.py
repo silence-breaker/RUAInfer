@@ -19,6 +19,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from ruainfer.orchestrator.control_shim import (
+        AdmissionRejected,
+        FastLogprobDecider,
+        LocalControlShim,
+    )
     from ruainfer.orchestrator.launcher import (
         ManifestHttpServer,
         StackLauncher,
@@ -57,9 +62,12 @@ if TYPE_CHECKING:
     )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "AdmissionRejected": ("ruainfer.orchestrator.control_shim", "AdmissionRejected"),
     "CudaMpsController": ("ruainfer.orchestrator.mps", "CudaMpsController"),
     "CudaMpsManager": ("ruainfer.orchestrator.mps", "CudaMpsManager"),
     "EndpointProcessState": ("ruainfer.orchestrator.state", "EndpointProcessState"),
+    "FastLogprobDecider": ("ruainfer.orchestrator.control_shim", "FastLogprobDecider"),
+    "LocalControlShim": ("ruainfer.orchestrator.control_shim", "LocalControlShim"),
     "ManifestHttpServer": ("ruainfer.orchestrator.launcher", "ManifestHttpServer"),
     "ProcessSpec": ("ruainfer.orchestrator.supervisor", "ProcessSpec"),
     "ProcessSupervisor": ("ruainfer.orchestrator.supervisor", "ProcessSupervisor"),
@@ -101,9 +109,12 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 __all__ = [
+    "AdmissionRejected",
     "CudaMpsController",
     "CudaMpsManager",
     "EndpointProcessState",
+    "FastLogprobDecider",
+    "LocalControlShim",
     "ManifestHttpServer",
     "ProcessSpec",
     "ProcessSupervisor",

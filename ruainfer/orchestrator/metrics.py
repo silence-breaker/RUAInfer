@@ -86,6 +86,17 @@ class RequestMetrics:
         self._lock = Lock()
         self._spans: dict[str, dict[str, Any]] = {}
         self._reader = None
+        self._cp_counters: dict[str, int] = {
+            "media_uploads": 0,
+            "media_bytes": 0,
+            "observation_uploads": 0,
+            "vit_uuid_injections": 0,
+            "vit_uuid_cache_hits": 0,
+            "stale_dropped": 0,
+            "session_aborts": 0,
+            "kv_evictions": 0,
+        }
+        self._decide_latencies_ms: list[float] = []
         if scheduler_log is not None:
             log_path = Path(scheduler_log)
             if log_path.is_file():
@@ -98,6 +109,37 @@ class RequestMetrics:
             parsed = parse_scheduler_stats_line(line)
             if parsed is not None:
                 self._spans[parsed["rid"]] = parsed
+
+    def record_control_plane(
+        self,
+        *,
+        media_uploads: int = 0,
+        media_bytes: int = 0,
+        observation_uploads: int = 0,
+        vit_uuid_injections: int = 0,
+        vit_uuid_cache_hits: int = 0,
+        stale_dropped: int = 0,
+        session_aborts: int = 0,
+        kv_evictions: int = 0,
+        decide_latency_ms: float | None = None,
+    ) -> None:
+        """Increment control-plane telemetry counters safely across threads."""
+        with self._lock:
+            deltas = {
+                "media_uploads": media_uploads,
+                "media_bytes": media_bytes,
+                "observation_uploads": observation_uploads,
+                "vit_uuid_injections": vit_uuid_injections,
+                "vit_uuid_cache_hits": vit_uuid_cache_hits,
+                "stale_dropped": stale_dropped,
+                "session_aborts": session_aborts,
+                "kv_evictions": kv_evictions,
+            }
+            for k, v in deltas.items():
+                if v:
+                    self._cp_counters[k] += int(v)
+            if decide_latency_ms is not None:
+                self._decide_latencies_ms.append(float(decide_latency_ms))
 
     def record(
         self,
@@ -163,7 +205,30 @@ class RequestMetrics:
                 lats = bucket.pop("latencies_ms")
                 bucket["mean_latency_ms"] = sum(lats) / len(lats) if lats else 0.0
                 roles_out[role] = bucket
-            return {"total_requests": len(self.rows), "roles": roles_out}
+            dlats = sorted(self._decide_latencies_ms)
+            n_d = len(dlats)
+
+            def _pct(q: float) -> float:
+                if not dlats:
+                    return 0.0
+                idx = min(n_d - 1, max(0, int(round(q * (n_d - 1)))))
+                return dlats[idx]
+
+            cp_out: dict[str, Any] = {
+                **self._cp_counters,
+                "decide": {
+                    "count": n_d,
+                    "p50_ms": _pct(0.50),
+                    "p95_ms": _pct(0.95),
+                    "p99_ms": _pct(0.99),
+                },
+            }
+            return {
+                "total_requests": len(self.rows),
+                "roles": roles_out,
+                "control_plane": cp_out,
+                **self._cp_counters,
+            }
 
     def flush(self) -> Path | None:
         """Write recorded rows to ``inference_requests.jsonl`` if configured."""

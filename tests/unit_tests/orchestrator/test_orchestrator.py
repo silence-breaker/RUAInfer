@@ -208,23 +208,33 @@ def test_manifest_http_server_v3_routes_only() -> None:
             httpx.get(f"{srv.url}/v1/ruainfer/metrics", trust_env=False).status_code
             == 200
         )
-        # Legacy Option-A / session / eviction routes must return 404
+        # Stateless Skydive control-plane routes are live; legacy Option-A chat root is 404
         assert (
             httpx.post(
                 f"{srv.url}/v1/ruainfer/evict", json={}, trust_env=False
             ).status_code
-            == 404
-        )
-        assert (
-            httpx.post(
-                f"{srv.url}/v1/ruainfer/observations", json={}, trust_env=False
-            ).status_code
-            == 404
+            == 200
         )
         assert (
             httpx.post(
                 f"{srv.url}/v1/ruainfer/sessions/s1/abort", json={}, trust_env=False
             ).status_code
+            == 200
+        )
+        assert (
+            httpx.post(
+                f"{srv.url}/v1/ruainfer/observations", json={}, trust_env=False
+            ).status_code
+            == 400
+        )
+        assert (
+            httpx.post(
+                f"{srv.url}/v1/chat/completions", json={}, trust_env=False
+            ).status_code
+            == 404
+        )
+        assert (
+            httpx.post(f"{srv.url}/v1/responses", json={}, trust_env=False).status_code
             == 404
         )
 

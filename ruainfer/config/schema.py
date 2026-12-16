@@ -45,6 +45,10 @@ class GatewayConfig(StrictConfigModel):
     cors_origins: list[str] = Field(default_factory=list)
     request_timeout_s: float = Field(default=30.0, gt=0.0)
     health_interval_s: float = Field(default=5.0, gt=0.0)
+    shm_media_root: str = Field(default="/dev/shm/ruainfer/media", min_length=1)
+    max_media_ring_items: int = Field(default=128, ge=8, le=4096)
+    enable_control_shim: bool = False
+    proxy_openai_roles: bool = False
 
     def resolved_cors_origins(self) -> list[str]:
         """Return the effective list of CORS allowed origins."""
