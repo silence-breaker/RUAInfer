@@ -42,6 +42,7 @@ class RoleEndpoint:
     capabilities: tuple[str, ...] = ()
     endpoint_id: str = ""
     api: str = ""
+    ws_url: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -71,6 +72,8 @@ class RoleEndpoint:
             payload["endpoint_id"] = self.endpoint_id
         if self.api:
             payload["api"] = self.api
+        if self.ws_url:
+            payload["ws_url"] = self.ws_url
         if self.extra:
             payload["extra"] = dict(self.extra)
         return payload
@@ -109,6 +112,11 @@ class RoleEndpoint:
             capabilities=tuple(str(item) for item in capabilities_raw),
             endpoint_id=str(data.get("endpoint_id", "")),
             api=str(data.get("api", "")),
+            ws_url=(
+                str(data["ws_url"])
+                if isinstance(data.get("ws_url"), str) and data.get("ws_url")
+                else None
+            ),
             extra=dict(extra_raw),
         )
 

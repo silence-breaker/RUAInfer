@@ -445,3 +445,55 @@ def test_latest_wins_supersede_and_epoch_abort(tmp_path: Path) -> None:
                 )
                 assert old_ep.status_code == 409
                 assert old_ep.json()["error"]["code"] == "stale_epoch"
+
+
+def test_vllm_omni_engine_and_manifest_ws_url_host_rewrite() -> None:
+    """VllmOmniEngineBackend and manifest host rewriting handle ws_url cleanly."""
+    from ruainfer.config import build_deployment_plan, load_config_dict
+    from ruainfer.core.config import ModelConfig
+    from ruainfer.core.roles import ModelRole
+    from ruainfer.engines import get_engine, list_engines
+    from ruainfer.orchestrator import resolve_manifest_for_host
+    from ruainfer.orchestrator.launcher import manifest_from_deployment_plan
+
+    assert "vllm_omni" in list_engines()
+    backend = get_engine("vllm_omni")
+    spec = backend.build_launch_spec(
+        ModelConfig(
+            role=ModelRole.OBSERVER,
+            model_id="Qwen/Qwen2.5-Omni-7B",
+            host="0.0.0.0",
+            port=26794,
+            engine_args={"deploy_config": "/tmp/qwen_omni.yaml"},
+        )
+    )
+    assert "--omni" in spec.command
+    assert "--deploy-config" in spec.command
+    assert spec.metadata["ws_stream_path"] == "/v1/video/chat/stream"
+
+    cfg = load_config_dict(
+        {
+            "name": "omni-host-rewrite",
+            "gateway": {"host": "0.0.0.0", "port": 18080},
+            "endpoints": {
+                "omni": {
+                    "backend": "vllm_omni",
+                    "model": "Qwen/Qwen2.5-Omni-7B",
+                    "host": "0.0.0.0",
+                    "port": 26794,
+                }
+            },
+            "roles": {"observer": "omni", "duplex": "omni"},
+        }
+    )
+    manifest = manifest_from_deployment_plan(build_deployment_plan(cfg))
+    resolved = resolve_manifest_for_host(manifest, "10.20.30.40:18080")
+    assert resolved["roles"]["observer"]["protocol"] == "omni_stream"
+    assert (
+        resolved["roles"]["observer"]["ws_url"]
+        == "ws://10.20.30.40:26794/v1/video/chat/stream"
+    )
+    assert (
+        resolved["roles"]["duplex"]["extra"]["ws_url"]
+        == "ws://10.20.30.40:26794/v1/video/chat/stream"
+    )

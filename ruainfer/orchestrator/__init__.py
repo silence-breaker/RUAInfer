@@ -21,9 +21,9 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from ruainfer.orchestrator.control_shim import (
         AdmissionRejected,
-        FastLogprobDecider,
         LocalControlShim,
     )
+    from ruainfer.orchestrator.fast_decider import FastLogprobDecider
     from ruainfer.orchestrator.launcher import (
         ManifestHttpServer,
         StackLauncher,
@@ -31,6 +31,7 @@ if TYPE_CHECKING:
         resolve_manifest_for_host,
         serve_from_args,
     )
+    from ruainfer.orchestrator.media_rewriter import MediaUuidRewriter
     from ruainfer.orchestrator.metrics import (
         RequestMetrics,
         find_scheduler_log,
@@ -66,8 +67,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "CudaMpsController": ("ruainfer.orchestrator.mps", "CudaMpsController"),
     "CudaMpsManager": ("ruainfer.orchestrator.mps", "CudaMpsManager"),
     "EndpointProcessState": ("ruainfer.orchestrator.state", "EndpointProcessState"),
-    "FastLogprobDecider": ("ruainfer.orchestrator.control_shim", "FastLogprobDecider"),
+    "FastLogprobDecider": ("ruainfer.orchestrator.fast_decider", "FastLogprobDecider"),
     "LocalControlShim": ("ruainfer.orchestrator.control_shim", "LocalControlShim"),
+    "MediaUuidRewriter": ("ruainfer.orchestrator.media_rewriter", "MediaUuidRewriter"),
     "ManifestHttpServer": ("ruainfer.orchestrator.launcher", "ManifestHttpServer"),
     "ProcessSpec": ("ruainfer.orchestrator.supervisor", "ProcessSpec"),
     "ProcessSupervisor": ("ruainfer.orchestrator.supervisor", "ProcessSupervisor"),
@@ -115,6 +117,7 @@ __all__ = [
     "EndpointProcessState",
     "FastLogprobDecider",
     "LocalControlShim",
+    "MediaUuidRewriter",
     "ManifestHttpServer",
     "ProcessSpec",
     "ProcessSupervisor",

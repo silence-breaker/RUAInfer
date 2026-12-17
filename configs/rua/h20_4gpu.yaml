@@ -1,0 +1,117 @@
+# RUA preset for 4x NVIDIA H20-3e (SM90a, 141GB HBM3e, NVSwitch, CUDA 13.0)
+name: rua
+
+gateway:
+  host: 127.0.0.1
+  port: 8080
+  enable_control_shim: true
+  proxy_openai_roles: true
+  max_media_ring_items: 256
+
+endpoints:
+  planner:
+    api: openai
+    backend: vllm
+    model: RLinf/Lento-1.0
+    host: 127.0.0.1
+    port: 26793
+    gpus: [0, 1]
+    tp: 2
+    gpu_memory_utilization: 0.72
+    max_model_len: 65536
+    max_num_seqs: 8
+    max_num_batched_tokens: 16384
+    dtype: bfloat16
+    enable_prefix_caching: true
+    enable_cuda_graph: true
+    plugins:
+      - hopper_fused
+    capabilities:
+      - chat_completions
+      - tool_calling
+      - vision
+      - kv_eviction
+    args:
+      served_model_name: RLinf/Lento-1.0
+      attention_backend: FLASH_ATTN
+      cudagraph_mode: FULL_AND_PIECEWISE
+      cudagraph_mm_encoder: true
+      async_scheduling: true
+      use_v2_model_runner: true
+      allowed_local_media_path: /dev/shm/ruainfer/media
+      tool_call_parser: qwen3_coder
+      default_chat_template_kwargs:
+        enable_thinking: false
+      mamba_cache_mode: align
+      limit_mm_per_prompt:
+        image: 8
+    env:
+      OMP_NUM_THREADS: "1"
+      VLLM_WORKER_MULTIPROC_METHOD: spawn
+
+  omni_observer:
+    api: omni_stream
+    backend: vllm_omni
+    model: Qwen/Qwen2.5-Omni-7B
+    host: 127.0.0.1
+    port: 26794
+    gpus: [2]
+    tp: 1
+    gpu_memory_utilization: 0.70
+    max_model_len: 16384
+    max_num_seqs: 8
+    dtype: bfloat16
+    capabilities:
+      - video_stream
+      - audio_stream
+      - chat_completions
+      - vision
+    args:
+      trust_remote_code: true
+      allowed_local_media_path: /dev/shm/ruainfer/media
+    env:
+      OMP_NUM_THREADS: "1"
+      VLLM_WORKER_MULTIPROC_METHOD: spawn
+
+  molmo:
+    api: grounder
+    backend: role_worker
+    adapter: molmo
+    runtime: vllm
+    model: allenai/Molmo2-8B
+    host: 127.0.0.1
+    port: 28320
+    gpus: [3]
+    tp: 1
+    gpu_memory_utilization: 0.45
+    max_model_len: 4096
+    max_num_seqs: 8
+    dtype: bfloat16
+    enable_cuda_graph: true
+    speculative:
+      enabled: true
+      method: point_ngram
+      num_tokens: 7
+      prompt_lookup_min: 2
+      prompt_lookup_max: 3
+    plugins:
+      - molmo_point_ngram
+    capabilities:
+      - ground
+      - ground_surface
+      - verify
+      - point_xy
+    options:
+      max_crops: 6
+      compile_mm_encoder: false
+      rpc_codec: msgpack
+    env:
+      OMP_NUM_THREADS: "1"
+      VLLM_WORKER_MULTIPROC_METHOD: spawn
+
+roles:
+  planner: planner
+  observer: omni_observer
+  decider: omni_observer
+  duplex: omni_observer
+  grounder: molmo

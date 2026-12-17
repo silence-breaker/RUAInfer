@@ -39,6 +39,7 @@ class RoleProtocol(str, Enum):
     """Transport protocol spoken by a role endpoint."""
 
     OPENAI_HTTP = "openai_http"
+    OMNI_STREAM = "omni_stream"
     ROLE_RPC = "role_rpc"
 
 

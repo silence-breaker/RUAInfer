@@ -125,6 +125,11 @@ class OpenAIEndpointHandle:
         return self._endpoint.model_id
 
     @property
+    def ws_url(self) -> str | None:
+        """Return the streaming WebSocket URL when served via ``vllm_omni``."""
+        return self._endpoint.ws_url or self._endpoint.extra.get("ws_url")
+
+    @property
     def endpoint_id(self) -> str:
         """Return the logical endpoint name from the manifest."""
         return self._endpoint.endpoint_id
@@ -383,8 +388,9 @@ class RUAInferClient:
 
         base_role = parse_role(role_key)
         if (
-            endpoint.protocol == RoleProtocol.OPENAI_HTTP.value
-            or endpoint.api == "openai"
+            endpoint.protocol
+            in (RoleProtocol.OPENAI_HTTP.value, RoleProtocol.OMNI_STREAM.value)
+            or endpoint.api in ("openai", "omni_stream")
             or base_role in OPENAI_HTTP_ROLES
         ):
             handle: Any = OpenAIEndpointHandle(endpoint, timeout_s=self._timeout_s)

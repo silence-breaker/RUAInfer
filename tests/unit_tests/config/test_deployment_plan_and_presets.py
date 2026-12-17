@@ -237,3 +237,18 @@ def test_plan_advertises_served_model_name_and_connectable_wildcard_health(
     assert plan.endpoints["sam3"].base_url == "http://[::]:29325"
     assert plan.roles["planner"].model == expected_role_model
     assert plan.roles["segmenter.sam3"].model == "/weights/sam3.pt"
+
+
+@pytest.mark.parametrize("filename", ["h20_4gpu.yaml", "h20_8gpu.yaml"])
+def test_rua_omni_presets_and_vllm_omni_deployment_plan(filename: str) -> None:
+    """RUA H20 presets validate vllm_omni backend argv and ws_url bindings."""
+    preset = REPO_ROOT / "configs" / "rua" / filename
+    cfg = load_config(preset)
+    plan = build_deployment_plan(cfg, config_path=preset)
+    omni_ep = plan.endpoints["omni_observer"]
+    assert omni_ep.backend == "vllm_omni"
+    assert "--omni" in omni_ep.argv
+    assert omni_ep.ws_url == "ws://127.0.0.1:26794/v1/video/chat/stream"
+    assert plan.roles["observer"].ws_url == omni_ep.ws_url
+    assert plan.roles["duplex"].ws_url == omni_ep.ws_url
+    assert plan.roles["decider"].api == "omni_stream"

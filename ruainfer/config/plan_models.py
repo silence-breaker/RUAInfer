@@ -72,7 +72,7 @@ class EndpointLaunchSpec(PlanModel):
 
     name: str
     model: str
-    backend: Literal["vllm", "sglang", "role_worker"]
+    backend: Literal["vllm", "vllm_omni", "sglang", "role_worker"]
     api: str
     adapter: str | None = None
     runtime: str | None = None
@@ -82,6 +82,7 @@ class EndpointLaunchSpec(PlanModel):
     unix_socket: str | None = None
     base_url: str
     healthcheck_url: str
+    ws_url: str | None = None
     gpus: list[int] = Field(default_factory=list)
     tp: int = 1
     argv: list[str] = Field(default_factory=list)
@@ -187,6 +188,7 @@ class RoleManifestBinding(PlanModel):
     adapter: str | None = None
     base_url: str
     healthcheck_url: str
+    ws_url: str | None = None
     model: str
     capabilities: list[str] = Field(default_factory=list)
     overrides: dict[str, Any] = Field(default_factory=dict)

@@ -25,6 +25,7 @@ from ruainfer.engines.base import EngineBackend
 _ENGINE_REGISTRY: dict[str, type[EngineBackend]] = {}
 _BUILTIN_MODULES: dict[str, str] = {
     "vllm": "ruainfer.engines.vllm.backend",
+    "vllm_omni": "ruainfer.engines.vllm_omni.backend",
     "sglang": "ruainfer.engines.sglang.backend",
     "pytorch": "ruainfer.engines.pytorch.backend",
     "strata9": "ruainfer.engines.strata9.backend",

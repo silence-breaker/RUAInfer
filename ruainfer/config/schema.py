@@ -131,8 +131,11 @@ class EndpointConfig(StrictConfigModel):
     """Single deployment unit: 1 model, 1 backend, 1 process group."""
 
     model: str = Field(min_length=1)
-    backend: Literal["vllm", "sglang", "role_worker"]
-    api: Literal["openai", "grounder", "segmenter", "am_actor", "custom"] | None = None
+    backend: Literal["vllm", "vllm_omni", "sglang", "role_worker"]
+    api: (
+        Literal["openai", "omni_stream", "grounder", "segmenter", "am_actor", "custom"]
+        | None
+    ) = None
     adapter: str | None = Field(default=None, min_length=1)
     runtime: Literal["vllm", "torch", "pytorch"] | None = None
     python: str | None = Field(default=None, min_length=1)
@@ -170,12 +173,20 @@ class EndpointConfig(StrictConfigModel):
 
     @model_validator(mode="after")
     def _validate_endpoint(self) -> EndpointConfig:
-        if self.backend in ("vllm", "sglang"):
+        if self.backend in ("vllm", "sglang", "vllm_omni"):
+            allowed_apis = (
+                ("omni_stream", "openai")
+                if self.backend == "vllm_omni"
+                else ("openai",)
+            )
+            default_api = "omni_stream" if self.backend == "vllm_omni" else "openai"
             if self.api is None:
-                self.api = "openai"
-            elif self.api != "openai":
+                self.api = default_api  # type: ignore[assignment]
+            elif self.api not in allowed_apis:
                 raise ValueError(
-                    f"backend {self.backend!r} only serves api='openai'; "
+                    f"backend {self.backend!r} only serves api={allowed_apis[0]!r}; "
+                    if len(allowed_apis) == 1
+                    else f"backend {self.backend!r} only serves api in {allowed_apis}; "
                     f"use backend='role_worker' for api={self.api!r}"
                 )
             if self.adapter is not None:

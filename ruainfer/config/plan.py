@@ -99,7 +99,7 @@ def _connectable_local_host(host: str) -> str:
 
 
 def _resolve_advertised_model(ep: EndpointConfig) -> str:
-    if ep.backend in ("vllm", "sglang"):
+    if ep.backend in ("vllm", "vllm_omni", "sglang"):
         served = ep.args.get("served_model_name")
         if isinstance(served, str) and served.strip():
             return served.strip()
@@ -281,6 +281,53 @@ def _build_vllm_argv(py_bin: str, ep: EndpointConfig, port: int) -> list[str]:
         args,
         skip_keys=_VLLM_COMPILATION_ARG_KEYS | _VLLM_SPECIAL_ARG_KEYS,
     )
+    return argv
+
+
+def _build_vllm_omni_argv(py_bin: str, ep: EndpointConfig, port: int) -> list[str]:
+    args = ep.args
+    argv: list[str] = [
+        py_bin,
+        "-m",
+        "vllm.entrypoints.cli.main",
+        "serve",
+        ep.model,
+        "--omni",
+        "--host",
+        ep.host,
+        "--port",
+        str(port),
+        "--tensor-parallel-size",
+        str(ep.tp),
+        "--dtype",
+        ep.dtype,
+        "--gpu-memory-utilization",
+        str(ep.gpu_memory_utilization),
+    ]
+    if ep.dp > 1:
+        argv.extend(["--data-parallel-size", str(ep.dp)])
+    if ep.max_model_len is not None:
+        argv.extend(["--max-model-len", str(ep.max_model_len)])
+    if ep.max_num_seqs is not None:
+        argv.extend(["--max-num-seqs", str(ep.max_num_seqs)])
+    if ep.max_num_batched_tokens is not None:
+        argv.extend(["--max-num-batched-tokens", str(ep.max_num_batched_tokens)])
+    if deploy_cfg := args.get("deploy_config"):
+        argv.extend(["--deploy-config", str(deploy_cfg)])
+    if args.get("trust_remote_code", True):
+        argv.append("--trust-remote-code")
+    if media_path := args.get(
+        "allowed_local_media_path", _DEFAULT_ALLOWED_LOCAL_MEDIA_PATH
+    ):
+        argv.extend(["--allowed-local-media-path", str(media_path)])
+    if ep.enforce_eager or not ep.enable_cuda_graph:
+        argv.append("--enforce-eager")
+    skip_keys = (
+        {"deploy_config", "trust_remote_code", "allowed_local_media_path"}
+        | _VLLM_COMPILATION_ARG_KEYS
+        | _VLLM_SPECIAL_ARG_KEYS
+    )
+    _append_passthrough_args(argv, args, skip_keys=skip_keys)
     return argv
 
 
@@ -541,6 +588,10 @@ def build_deployment_plan(
                 env["VLLM_USE_V2_MODEL_RUNNER"] = "1"
             argv = _build_vllm_argv(py_bin, ep, ep_port)
             markers = ["vllm.entrypoints.openai.api_server", f"--port {ep_port}"]
+        elif ep.backend == "vllm_omni":
+            env["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+            argv = _build_vllm_omni_argv(py_bin, ep, ep_port)
+            markers = ["vllm.entrypoints.cli.main", "--omni", f"--port {ep_port}"]
         elif ep.backend == "sglang":
             argv = _build_sglang_argv(py_bin, ep, ep_port)
             markers = ["sglang.launch_server", f"--port {ep_port}"]
@@ -556,9 +607,15 @@ def build_deployment_plan(
         if ep.unix_socket:
             base_url = f"unix://{ep.unix_socket}"
             health_url = f"unix://{ep.unix_socket}/health"
+            ws_url: str | None = None
         else:
             base_url = f"http://{_format_http_host(ep.host)}:{ep_port}"
             health_url = f"http://{_connectable_local_host(ep.host)}:{ep_port}/health"
+            ws_url = (
+                f"ws://{_format_http_host(ep.host)}:{ep_port}/v1/video/chat/stream"
+                if ep.backend == "vllm_omni"
+                else None
+            )
 
         metadata: dict[str, Any] = {
             "dp": ep.dp,
@@ -585,6 +642,7 @@ def build_deployment_plan(
             unix_socket=ep.unix_socket,
             base_url=base_url,
             healthcheck_url=health_url,
+            ws_url=ws_url,
             gpus=list(ep.gpus),
             tp=ep.tp,
             argv=argv,
@@ -621,6 +679,7 @@ def build_deployment_plan(
             adapter=ep_spec.adapter,
             base_url=ep_spec.base_url,
             healthcheck_url=ep_spec.healthcheck_url,
+            ws_url=ep_spec.ws_url,
             model=_resolve_advertised_model(ep_cfg),
             capabilities=caps,
             overrides=merged_overrides,

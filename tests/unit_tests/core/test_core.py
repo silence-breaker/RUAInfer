@@ -144,3 +144,26 @@ def test_stack_manifest_validation_errors() -> None:
                 },
             }
         )
+
+
+def test_omni_stream_protocol_round_trip() -> None:
+    """RoleEndpoint and StackManifest preserve omni_stream protocol and ws_url."""
+    from ruainfer.core import RoleProtocol
+
+    manifest = StackManifest(
+        stack="rua-omni",
+        roles={
+            "observer": RoleEndpoint(
+                url="http://0.0.0.0:26794/v1",
+                protocol=RoleProtocol.OMNI_STREAM.value,
+                model_id="Qwen/Qwen2.5-Omni-7B",
+                capabilities=("video_stream", "audio_stream"),
+                api="omni_stream",
+                ws_url="ws://0.0.0.0:26794/v1/video/chat/stream",
+            )
+        },
+    )
+    restored = StackManifest.from_json(manifest.to_json())
+    obs = restored.require_role(ModelRole.OBSERVER)
+    assert obs.protocol == "omni_stream"
+    assert obs.ws_url == "ws://0.0.0.0:26794/v1/video/chat/stream"

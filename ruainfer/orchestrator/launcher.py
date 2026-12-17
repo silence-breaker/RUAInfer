@@ -47,9 +47,9 @@ from ruainfer.core.roles import RoleProtocol
 from ruainfer.media.shm_store import ShmMediaStore
 from ruainfer.orchestrator.control_shim import (
     AdmissionRejected,
-    FastLogprobDecider,
     LocalControlShim,
 )
+from ruainfer.orchestrator.fast_decider import FastLogprobDecider
 from ruainfer.orchestrator.metrics import RequestMetrics
 from ruainfer.orchestrator.mps import CudaMpsManager
 from ruainfer.orchestrator.state import (
@@ -124,20 +124,26 @@ def resolve_manifest_for_host(
                 f"http://{formatted_host}:{gateway_port}/v1/ruainfer/proxy/{rslug}/v1"
             )
             continue
-        raw_url = entry.get("url")
-        if not isinstance(raw_url, str) or not raw_url:
-            continue
-        parsed = urllib.parse.urlsplit(raw_url)
-        if parsed.scheme in {"http", "https"} and (parsed.hostname or "") in {
-            "0.0.0.0",
-            "::",
-        }:
-            netloc = (
-                f"{formatted_host}:{parsed.port}"
-                if parsed.port is not None
-                else formatted_host
-            )
-            entry["url"] = urllib.parse.urlunsplit(parsed._replace(netloc=netloc))
+
+        def _rewrite_wildcard(container: dict[str, Any], key: str) -> None:
+            raw_u = container.get(key)
+            if not isinstance(raw_u, str) or not raw_u:
+                return
+            parsed = urllib.parse.urlsplit(raw_u)
+            if parsed.scheme in {"http", "https", "ws", "wss"} and (
+                parsed.hostname or ""
+            ) in {"0.0.0.0", "::"}:
+                netloc = (
+                    f"{formatted_host}:{parsed.port}"
+                    if parsed.port is not None
+                    else formatted_host
+                )
+                container[key] = urllib.parse.urlunsplit(parsed._replace(netloc=netloc))
+
+        _rewrite_wildcard(entry, "url")
+        _rewrite_wildcard(entry, "ws_url")
+        if isinstance(entry.get("extra"), dict):
+            _rewrite_wildcard(entry["extra"], "ws_url")
     return payload
 
 
@@ -489,7 +495,9 @@ class ManifestHttpServer:
         upstreams = {
             rname: (_normalize_local_upstream_url(ep.url), ep.model_id)
             for rname, ep in manifest.roles.items()
-            if ep.protocol == RoleProtocol.OPENAI_HTTP.value and ep.url
+            if ep.protocol
+            in (RoleProtocol.OPENAI_HTTP.value, RoleProtocol.OMNI_STREAM.value)
+            and ep.url
         }
         if upstreams:
             self.shim.set_upstreams(upstreams)
@@ -660,6 +668,9 @@ def manifest_from_deployment_plan(plan: DeploymentPlan) -> StackManifest:
         if binding.api == "openai":
             protocol = RoleProtocol.OPENAI_HTTP.value
             url = f"{binding.base_url.rstrip('/')}/v1"
+        elif binding.api == "omni_stream":
+            protocol = RoleProtocol.OMNI_STREAM.value
+            url = f"{binding.base_url.rstrip('/')}/v1"
         else:
             protocol = RoleProtocol.ROLE_RPC.value
             url = binding.base_url
@@ -668,6 +679,8 @@ def manifest_from_deployment_plan(plan: DeploymentPlan) -> StackManifest:
             extra["adapter"] = binding.adapter
         if binding.overrides:
             extra["overrides"] = dict(binding.overrides)
+        if binding.ws_url:
+            extra["ws_url"] = binding.ws_url
         roles[role_name] = RoleEndpoint(
             url=url,
             protocol=protocol,
@@ -675,6 +688,7 @@ def manifest_from_deployment_plan(plan: DeploymentPlan) -> StackManifest:
             capabilities=tuple(binding.capabilities),
             endpoint_id=binding.endpoint,
             api=binding.api,
+            ws_url=binding.ws_url,
             extra=extra,
         )
     return StackManifest(
