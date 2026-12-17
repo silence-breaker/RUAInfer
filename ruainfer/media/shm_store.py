@@ -12,21 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Single-host ``/dev/shm`` zero-copy media store for multimodal frames."""
+"""Single-host ``/dev/shm`` zero-copy media store with static-reference pinning."""
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import os
-import re
 import threading
 import time
 import urllib.parse
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -41,234 +38,29 @@ from .image_io import (
     normalize_rgb_array,
     resize_rgb_array,
 )
+from .shm_refs import (
+    DEFAULT_SHM_MEDIA_ROOT,
+    EXT_BY_MEDIA_TYPE,
+    FRAME_REF_SCHEME,
+    MEDIA_REF_SCHEME,
+    SHM_MEDIA_ROOT_ENV,
+    SHM_URI_SCHEME,
+    ShmFrameRef,
+    ShmMediaRef,
+    atomic_write_bytes,
+    atomic_write_npy,
+    cleanup_shm_root,
+    extract_observation_items,
+    is_allowed_shm_path,
+    is_pinned_media,
+    is_shm_media_uri,
+    parse_frame_ref,
+    parse_frame_uri_options,
+    sanitize_media_stem,
+    validate_frame_id,
+)
 
-DEFAULT_SHM_MEDIA_ROOT = Path("/dev/shm/ruainfer/media")
-SHM_MEDIA_ROOT_ENV = "RUAINFER_SHM_MEDIA_ROOT"
-SHM_URI_SCHEME = "shm://"
-FRAME_REF_SCHEME = "ruainfer://frame/"
-MEDIA_REF_SCHEME = "ruainfer://media/"
-_EXT_BY_MEDIA_TYPE: dict[str, str] = {
-    "video/mp4": ".mp4",
-    "image/png": ".png",
-    "image/jpeg": ".jpg",
-    "image/jpg": ".jpg",
-    "image/webp": ".webp",
-}
-_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_ALLOWED_SHM_PREFIX = Path("/dev/shm")
-
-
-def validate_frame_id(frame_id: str) -> str:
-    """Validate and return a safe shared-memory frame identifier."""
-    cleaned = str(frame_id).strip()
-    if (
-        not cleaned
-        or cleaned in {".", ".."}
-        or ".." in cleaned
-        or "/" in cleaned
-        or "\\" in cleaned
-        or not _SAFE_ID_RE.fullmatch(cleaned)
-    ):
-        raise ValueError(f"unsafe shared-memory frame_id: {frame_id!r}")
-    return cleaned
-
-
-def parse_frame_uri_options(
-    value: Any,
-) -> tuple[str | None, dict[str, Any]]:
-    """Extract ``(frame_ref, render_options)`` if ``value`` encodes a frame ref."""
-    if isinstance(value, str):
-        raw = value.strip()
-        if raw.startswith(FRAME_REF_SCHEME):
-            rest = raw[len(FRAME_REF_SCHEME) :]
-            if "?" in rest:
-                ref_part, query_part = rest.split("?", 1)
-                params = urllib.parse.parse_qs(query_part)
-                opts: dict[str, Any] = {}
-                if "max_side" in params and params["max_side"][0]:
-                    opts["max_side"] = int(params["max_side"][0])
-                fmt_val = params.get("format") or params.get("image_format")
-                if fmt_val and fmt_val[0]:
-                    opts["image_format"] = str(fmt_val[0])
-                q_val = params.get("quality") or params.get("jpeg_quality")
-                if q_val and q_val[0]:
-                    opts["jpeg_quality"] = int(q_val[0])
-                return ref_part.strip("/") or None, opts
-            return rest.strip("/") or None, {}
-        return None, {}
-    if isinstance(value, Mapping):
-        ref = value.get("frame_ref") or value.get("__ruainfer_frame_ref__")
-        if isinstance(ref, str) and ref.strip():
-            cleaned = ref.strip()
-            if cleaned.startswith(FRAME_REF_SCHEME):
-                return parse_frame_uri_options(cleaned)
-            opts = {}
-            for key in ("max_side", "image_format", "jpeg_quality"):
-                if value.get(key) is not None:
-                    opts[key] = value[key]
-            return cleaned, opts
-    return None, {}
-
-
-def parse_frame_ref(value: Any) -> str | None:
-    """Return bare ``frame_ref`` identifier if ``value`` references a stored frame."""
-    ref, _ = parse_frame_uri_options(value)
-    return ref
-
-
-def is_shm_media_uri(value: Any) -> bool:
-    """Return True if ``value`` looks like a ``shm://``, ``ruainfer://frame/``, or ``file://`` media reference."""
-    if isinstance(value, ShmFrameRef):
-        return True
-    if isinstance(value, Mapping):
-        return any(
-            isinstance(value.get(k), str) and bool(value.get(k))
-            for k in (
-                "frame_ref",
-                "__ruainfer_frame_ref__",
-                "shm_uri",
-                "file_url",
-                "npy_path",
-            )
-        )
-    if isinstance(value, str):
-        text = value.strip()
-        return text.startswith(
-            (SHM_URI_SCHEME, FRAME_REF_SCHEME, MEDIA_REF_SCHEME, "file://")
-        )
-    return False
-
-
-def _atomic_write_bytes(target: Path, data: bytes) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-    try:
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp, target)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-
-
-def _atomic_write_npy(target: Path, arr: np.ndarray) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-    try:
-        with open(tmp, "wb") as fh:
-            np.save(fh, arr, allow_pickle=False)
-        os.replace(tmp, target)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-
-
-@dataclass(frozen=True)
-class ShmFrameRef:
-    """Metadata handle for a frame stored in ``ShmMediaStore``."""
-
-    frame_id: str
-    content_sha256: str
-    width: int
-    height: int
-    dtype: str
-    shape: tuple[int, int, int]
-    npy_path: Path
-    png_path: Path
-    meta_path: Path
-    shm_uri: str
-    file_url: str
-    npy_file_url: str
-    created_at: float
-    camera: str = "primary"
-
-    def to_dict(self) -> dict[str, Any]:
-        """Serialize handle metadata to a JSON-compatible dictionary."""
-        return {
-            "frame_id": self.frame_id,
-            "frame_ref": self.frame_id,
-            "content_sha256": self.content_sha256,
-            "width": self.width,
-            "height": self.height,
-            "dtype": self.dtype,
-            "shape": list(self.shape),
-            "npy_path": str(self.npy_path),
-            "png_path": str(self.png_path),
-            "meta_path": str(self.meta_path),
-            "shm_uri": self.shm_uri,
-            "file_url": self.file_url,
-            "npy_file_url": self.npy_file_url,
-            "created_at": self.created_at,
-            "camera": self.camera,
-        }
-
-    @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ShmFrameRef:
-        """Reconstruct a ``ShmFrameRef`` from serialized metadata."""
-        shape_raw = data["shape"]
-        shape = (int(shape_raw[0]), int(shape_raw[1]), int(shape_raw[2]))
-        npy_path = Path(str(data["npy_path"]))
-        png_path = Path(str(data["png_path"]))
-        meta_path = Path(str(data["meta_path"]))
-        fid = str(data["frame_id"])
-        return cls(
-            frame_id=fid,
-            content_sha256=str(data["content_sha256"]),
-            width=int(data["width"]),
-            height=int(data["height"]),
-            dtype=str(data.get("dtype", "uint8")),
-            shape=shape,
-            npy_path=npy_path,
-            png_path=png_path,
-            meta_path=meta_path,
-            shm_uri=str(data.get("shm_uri", f"{SHM_URI_SCHEME}{fid}")),
-            file_url=str(data.get("file_url") or png_path.resolve().as_uri()),
-            npy_file_url=str(data.get("npy_file_url") or npy_path.resolve().as_uri()),
-            created_at=float(data.get("created_at", 0.0)),
-            camera=str(data.get("camera", "primary")),
-        )
-
-
-@dataclass(frozen=True)
-class ShmMediaRef:
-    """Metadata handle for one media clip or encoded frame in ``ShmMediaStore``."""
-
-    media_id: str
-    content_sha256: str
-    media_type: str
-    byte_size: int
-    file_path: Path
-    file_url: str
-    ruainfer_uri: str
-    camera: str = "primary"
-    seq: int | None = None
-    created_at: float = 0.0
-    meta: dict[str, Any] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        """Serialize handle metadata to a JSON-compatible dictionary."""
-        return {
-            "media_id": self.media_id,
-            "sha256": self.content_sha256,
-            "content_sha256": self.content_sha256,
-            "media_type": self.media_type,
-            "byte_size": self.byte_size,
-            "bytes": self.byte_size,
-            "path": str(self.file_path),
-            "url": self.file_url,
-            "file_url": self.file_url,
-            "ruainfer_uri": self.ruainfer_uri,
-            "camera": self.camera,
-            "seq": self.seq,
-            "created_at": self.created_at,
-            "meta": dict(self.meta),
-        }
+_MAX_PINNED_MEDIA = 64
 
 
 class ShmMediaStore:
@@ -288,6 +80,7 @@ class ShmMediaStore:
         self._max_ring_items = int(max_ring_items)
         self._lock = threading.Lock()
         self._media_ring: OrderedDict[str, ShmMediaRef] = OrderedDict()
+        self._pinned_media: OrderedDict[str, ShmMediaRef] = OrderedDict()
         self._sha_by_url: dict[str, str] = {}
 
     @property
@@ -302,16 +95,6 @@ class ShmMediaStore:
             self._root / f"{fid}.png",
             self._root / f"{fid}.json",
         )
-
-    def _is_allowed_local_path(self, path: Path) -> bool:
-        resolved = path.resolve()
-        if resolved.is_relative_to(self._root):
-            return True
-        if _ALLOWED_SHM_PREFIX.exists() and resolved.is_relative_to(
-            _ALLOWED_SHM_PREFIX.resolve()
-        ):
-            return True
-        return False
 
     def put_rgb(
         self,
@@ -336,9 +119,9 @@ class ShmMediaStore:
         with self._lock:
             self._root.mkdir(parents=True, exist_ok=True)
             if not npy_path.is_file():
-                _atomic_write_npy(npy_path, arr)
+                atomic_write_npy(npy_path, arr)
             if write_png and not png_path.is_file():
-                _atomic_write_bytes(png_path, encode_png_stdlib(arr))
+                atomic_write_bytes(png_path, encode_png_stdlib(arr))
             ref = ShmFrameRef(
                 frame_id=fid,
                 content_sha256=digest,
@@ -356,7 +139,7 @@ class ShmMediaStore:
                 camera=str(camera or "primary"),
             )
             if not meta_path.is_file():
-                _atomic_write_bytes(
+                atomic_write_bytes(
                     meta_path,
                     (json.dumps(ref.to_dict(), sort_keys=True) + "\n").encode("utf-8"),
                 )
@@ -391,7 +174,6 @@ class ShmMediaStore:
     ) -> tuple[str | None, Path | None, dict[str, Any]]:
         if isinstance(ref_or_uri, ShmFrameRef):
             return validate_frame_id(ref_or_uri.frame_id), None, {}
-
         if isinstance(ref_or_uri, Mapping):
             for key in (
                 "shm_uri",
@@ -410,11 +192,10 @@ class ShmMediaStore:
             npy_raw = ref_or_uri.get("npy_path")
             if isinstance(npy_raw, str) and npy_raw.strip():
                 p = Path(npy_raw.strip())
-                if not self._is_allowed_local_path(p):
+                if not is_allowed_shm_path(p, self._root):
                     raise ValueError(f"path outside allowed /dev/shm root: {p}")
                 return None, p.resolve(), {}
             raise ValueError("mapping does not contain a valid frame reference")
-
         if not isinstance(ref_or_uri, str):
             raise TypeError(
                 f"unsupported frame reference type: {type(ref_or_uri).__name__}"
@@ -423,10 +204,9 @@ class ShmMediaStore:
         raw = ref_or_uri.strip()
         if not raw:
             raise ValueError("frame reference must be non-empty")
-
         opts: dict[str, Any] = {}
         if "?" in raw and raw.startswith((SHM_URI_SCHEME, FRAME_REF_SCHEME)):
-            base_part, query_part = raw.split("?", 1)
+            raw, query_part = raw.split("?", 1)
             params = urllib.parse.parse_qs(query_part)
             if "max_side" in params and params["max_side"][0]:
                 opts["max_side"] = int(params["max_side"][0])
@@ -436,12 +216,13 @@ class ShmMediaStore:
             q_val = params.get("quality") or params.get("jpeg_quality")
             if q_val and q_val[0]:
                 opts["jpeg_quality"] = int(q_val[0])
-            raw = base_part
 
         if raw.startswith(FRAME_REF_SCHEME):
-            fid = raw[len(FRAME_REF_SCHEME) :].strip("/")
-            return validate_frame_id(fid), None, opts
-
+            return (
+                validate_frame_id(raw[len(FRAME_REF_SCHEME) :].strip("/")),
+                None,
+                opts,
+            )
         if raw.startswith(SHM_URI_SCHEME):
             rest = raw[len(SHM_URI_SCHEME) :].strip("/")
             if rest.startswith("ruainfer/media/"):
@@ -451,10 +232,9 @@ class ShmMediaStore:
                     rest = rest[: -len(suffix)]
                     break
             return validate_frame_id(rest), None, opts
-
         if raw.startswith("file://"):
             path = file_url_to_path(raw).resolve()
-            if not self._is_allowed_local_path(path):
+            if not is_allowed_shm_path(path, self._root):
                 raise ValueError(f"file:// URL outside allowed /dev/shm root: {raw!r}")
             if path.is_relative_to(self._root) and path.suffix in {
                 ".npy",
@@ -463,7 +243,6 @@ class ShmMediaStore:
             }:
                 return validate_frame_id(path.stem), path, opts
             return None, path, opts
-
         return validate_frame_id(raw), None, opts
 
     def resolve_ref(
@@ -486,9 +265,9 @@ class ShmMediaStore:
             _, _, meta_path = self._paths_for_id(fid)
 
         if meta_path.is_file():
-            data = json.loads(meta_path.read_text(encoding="utf-8"))
-            return ShmFrameRef.from_dict(data)
-
+            return ShmFrameRef.from_dict(
+                json.loads(meta_path.read_text(encoding="utf-8"))
+            )
         npy_path, png_path, meta_path = self._paths_for_id(fid)
         if not npy_path.is_file():
             raise KeyError(f"unknown shared-memory frame_ref {fid!r}")
@@ -530,7 +309,7 @@ class ShmMediaStore:
     def resolve_rgb(
         self, ref_or_uri: str | Mapping[str, Any] | ShmFrameRef
     ) -> np.ndarray:
-        """Resolve ``ref_or_uri`` to an ``HxWx3`` ``uint8`` RGB array (``np.memmap`` when ``.npy`` exists)."""
+        """Resolve ``ref_or_uri`` to an ``HxWx3`` ``uint8`` RGB array."""
         fid, path, opts = self._parse_ref(ref_or_uri)
         arr: np.ndarray | None = None
         if fid is not None:
@@ -542,18 +321,14 @@ class ShmMediaStore:
         if arr is None and path is not None and path.is_file():
             if path.suffix == ".npy":
                 arr = np.load(str(path), mmap_mode="r", allow_pickle=False)
+            elif (sibling_npy := path.with_suffix(".npy")).is_file():
+                arr = np.load(str(sibling_npy), mmap_mode="r", allow_pickle=False)
             else:
-                sibling_npy = path.with_suffix(".npy")
-                if sibling_npy.is_file():
-                    arr = np.load(str(sibling_npy), mmap_mode="r", allow_pickle=False)
-                else:
-                    arr = decode_bytes_to_rgb(path.read_bytes())
+                arr = decode_bytes_to_rgb(path.read_bytes())
         if arr is None:
             raise KeyError(f"unknown shared-memory frame {ref_or_uri!r}")
         max_side = opts.get("max_side")
-        if max_side is not None:
-            return resize_rgb_array(arr, int(max_side))
-        return arr
+        return resize_rgb_array(arr, int(max_side)) if max_side is not None else arr
 
     def resolve_file_url(
         self, ref_or_uri: str | Mapping[str, Any] | ShmFrameRef
@@ -569,7 +344,7 @@ class ShmMediaStore:
             if not npy_path.is_file():
                 raise KeyError(f"unknown shared-memory frame_ref {fid!r}")
             arr = np.load(str(npy_path), mmap_mode="r", allow_pickle=False)
-            _atomic_write_bytes(png_path, encode_png_stdlib(arr))
+            atomic_write_bytes(png_path, encode_png_stdlib(arr))
         return png_path.resolve().as_uri()
 
     def exists(self, ref_or_uri: str | Mapping[str, Any] | ShmFrameRef) -> bool:
@@ -582,9 +357,7 @@ class ShmMediaStore:
             npy_path, png_path, _ = self._paths_for_id(fid)
             if npy_path.is_file() or png_path.is_file():
                 return True
-        if path is not None and path.is_file():
-            return True
-        return False
+        return path is not None and path.is_file()
 
     def remove(self, ref_or_uri: str | Mapping[str, Any] | ShmFrameRef) -> bool:
         """Delete the stored ``.npy``, ``.png``, and ``.json`` files for a frame."""
@@ -611,71 +384,13 @@ class ShmMediaStore:
         remove_all: bool = False,
     ) -> dict[str, int]:
         """Evict expired, over-budget, or all frames under this store root."""
-        removed_frames = 0
-        removed_files = 0
-        freed_bytes = 0
-        if not self._root.is_dir():
-            return {
-                "removed_frames": 0,
-                "removed_files": 0,
-                "freed_bytes": 0,
-            }
-
-        now = time.time()
         with self._lock:
-            grouped: dict[str, list[Path]] = {}
-            for entry in sorted(self._root.iterdir()):
-                if entry.is_file() and not entry.name.startswith("."):
-                    grouped.setdefault(entry.stem, []).append(entry)
-
-            entries: list[tuple[float, str, list[Path], int]] = []
-            for fid, files in grouped.items():
-                mtime = max(f.stat().st_mtime for f in files)
-                size = sum(f.stat().st_size for f in files)
-                entries.append((mtime, fid, files, size))
-            entries.sort(key=lambda item: item[0])
-
-            def _drop(files: list[Path], size: int) -> None:
-                nonlocal removed_frames, removed_files, freed_bytes
-                for f in files:
-                    try:
-                        f.unlink(missing_ok=True)
-                        removed_files += 1
-                    except OSError:
-                        pass
-                removed_frames += 1
-                freed_bytes += size
-
-            if remove_all:
-                for _, _, files, size in entries:
-                    _drop(files, size)
-                return {
-                    "removed_frames": removed_frames,
-                    "removed_files": removed_files,
-                    "freed_bytes": freed_bytes,
-                }
-
-            kept: list[tuple[float, str, list[Path], int]] = []
-            for mtime, fid, files, size in entries:
-                if max_age_s is not None and (now - mtime) >= float(max_age_s):
-                    _drop(files, size)
-                else:
-                    kept.append((mtime, fid, files, size))
-
-            if max_bytes is not None:
-                budget = max(0, int(max_bytes))
-                total = sum(item[3] for item in kept)
-                for _, _, files, size in kept:
-                    if total <= budget:
-                        break
-                    _drop(files, size)
-                    total -= size
-
-        return {
-            "removed_frames": removed_frames,
-            "removed_files": removed_files,
-            "freed_bytes": freed_bytes,
-        }
+            return cleanup_shm_root(
+                self._root,
+                max_age_s=max_age_s,
+                max_bytes=max_bytes,
+                remove_all=remove_all,
+            )
 
     def stats(self) -> dict[str, Any]:
         """Return current frame count and disk occupancy under ``/dev/shm``."""
@@ -694,14 +409,16 @@ class ShmMediaStore:
             "total_bytes": total_bytes,
         }
 
-    def _sanitize_media_stem(self, media_id: str) -> str:
-        raw = str(media_id or "").strip()
-        if not raw or raw in {".", ".."} or ".." in raw or "/" in raw or chr(92) in raw:
-            raise ValueError(f"unsafe shared-memory media_id: {media_id!r}")
-        cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._")
-        if not cleaned:
-            raise ValueError(f"invalid shared-memory media_id: {media_id!r}")
-        return cleaned
+    def _lookup_media_locked(self, stem: str) -> ShmMediaRef | None:
+        if (cached := self._pinned_media.get(stem)) is not None:
+            if cached.file_path.is_file():
+                self._pinned_media.move_to_end(stem)
+                return cached
+        if (cached := self._media_ring.get(stem)) is not None:
+            if cached.file_path.is_file():
+                self._media_ring.move_to_end(stem)
+                return cached
+        return None
 
     def put_media_bytes(
         self,
@@ -713,12 +430,12 @@ class ShmMediaStore:
         seq: int | None = None,
         meta: Mapping[str, Any] | None = None,
     ) -> ShmMediaRef:
-        """Write raw video or encoded image bytes into the bounded ``/dev/shm`` ring."""
+        """Write video or image bytes into ``/dev/shm``, pinning static reference items."""
         if not raw_bytes:
             raise ValueError("media payload must be non-empty")
-        stem = self._sanitize_media_stem(media_id)
+        stem = sanitize_media_stem(media_id)
         norm_type = str(media_type or "video/mp4").lower().split(";", 1)[0].strip()
-        ext = _EXT_BY_MEDIA_TYPE.get(norm_type, ".bin")
+        ext = EXT_BY_MEDIA_TYPE.get(norm_type, ".bin")
         fname = stem if stem.endswith(ext) else f"{stem}{ext}"
         target = (self._root / fname).resolve()
         if not target.is_relative_to(self._root):
@@ -729,19 +446,25 @@ class ShmMediaStore:
         now = time.time()
         file_url = target.as_uri()
         ruainfer_uri = f"{MEDIA_REF_SCHEME}{stem}"
+        pinned = is_pinned_media(camera, meta)
 
         with self._lock:
             self._root.mkdir(parents=True, exist_ok=True)
-            existing = self._media_ring.get(stem)
+            store = self._pinned_media if pinned else self._media_ring
+            other = self._media_ring if pinned else self._pinned_media
+            cap = _MAX_PINNED_MEDIA if pinned else self._max_ring_items
+
+            existing = store.get(stem)
             if (
                 existing is not None
                 and existing.content_sha256 == digest
                 and existing.file_path == target
                 and target.is_file()
             ):
-                self._media_ring.move_to_end(stem)
+                store.move_to_end(stem)
                 return existing
-            _atomic_write_bytes(target, data)
+
+            atomic_write_bytes(target, data)
             ref = ShmMediaRef(
                 media_id=stem,
                 content_sha256=digest,
@@ -755,17 +478,21 @@ class ShmMediaStore:
                 created_at=now,
                 meta=dict(meta or {}),
             )
-            self._media_ring.pop(stem, None)
-            self._media_ring[stem] = ref
+            other.pop(stem, None)
+            store.pop(stem, None)
+            store[stem] = ref
             self._sha_by_url[file_url] = digest
-            while len(self._media_ring) > self._max_ring_items:
-                _, old_ref = self._media_ring.popitem(last=False)
-                if old_ref.file_path != target:
-                    try:
-                        old_ref.file_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    self._sha_by_url.pop(old_ref.file_url, None)
+            while len(store) > cap:
+                _, old_ref = store.popitem(last=False)
+                if old_ref.file_path == target:
+                    continue
+                if any(r.file_path == old_ref.file_path for r in other.values()):
+                    continue
+                try:
+                    old_ref.file_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self._sha_by_url.pop(old_ref.file_url, None)
             return ref
 
     def put_observation_bundle(
@@ -784,53 +511,13 @@ class ShmMediaStore:
             observation_id
             or f"{session_id}-s{seq if seq is not None else int(time.time() * 1000)}"
         )
-        safe_obs = self._sanitize_media_stem(obs_id)
-        items: list[tuple[str, bytes, str, Mapping[str, Any] | None]] = []
-
-        def _extract_bytes(val: Any) -> tuple[bytes, str, Mapping[str, Any] | None]:
-            if isinstance(val, (bytes, bytearray, memoryview)):
-                return bytes(val), "image/png", None
-            if isinstance(val, str):
-                raw_s = val.strip()
-                if raw_s.startswith("data:") and "," in raw_s:
-                    hdr, b64 = raw_s.split(",", 1)
-                    mt = hdr[5:].split(";", 1)[0] or "image/png"
-                    return base64.b64decode(b64), mt, None
-                return base64.b64decode(raw_s), "image/png", None
-            if isinstance(val, Mapping):
-                mt = str(val.get("media_type") or "image/png")
-                meta = val.get("meta") if isinstance(val.get("meta"), Mapping) else None
-                for key in ("data_b64", "png_b64", "b64"):
-                    if isinstance(val.get(key), str):
-                        return base64.b64decode(val[key]), mt, meta
-                raw = val.get("bytes")
-                if isinstance(raw, (bytes, bytearray, memoryview)):
-                    return bytes(raw), mt, meta
-                if isinstance(val.get("url"), str):
-                    return _extract_bytes(val["url"])
-            raise ValueError(
-                f"unsupported observation frame entry: {type(val).__name__}"
-            )
-
-        if isinstance(frames, Mapping):
-            for cam, val in frames.items():
-                raw, mt, meta = _extract_bytes(val)
-                items.append((str(cam), raw, mt, meta))
-        else:
-            for idx, entry in enumerate(frames):
-                cam = (
-                    str(entry.get("camera") or f"cam_{idx}")
-                    if isinstance(entry, Mapping)
-                    else f"cam_{idx}"
-                )
-                raw, mt, meta = _extract_bytes(entry)
-                items.append((cam, raw, mt, meta))
-
+        safe_obs = sanitize_media_stem(obs_id)
+        items = extract_observation_items(frames)
         frame_refs: dict[str, str] = {}
         file_urls: dict[str, str] = {}
         sha256s: dict[str, str] = {}
         for cam, raw, mt, meta in items:
-            safe_cam = self._sanitize_media_stem(cam)
+            safe_cam = sanitize_media_stem(cam)
             ref = self.put_media_bytes(
                 f"{safe_obs}-{safe_cam}",
                 raw,
@@ -861,12 +548,11 @@ class ShmMediaStore:
         if raw.startswith("data:") or raw.startswith(("http://", "https://")):
             return raw, hashlib.sha256(raw.encode("utf-8")).hexdigest()
         if raw.startswith(MEDIA_REF_SCHEME):
-            stem = self._sanitize_media_stem(
+            stem = sanitize_media_stem(
                 raw[len(MEDIA_REF_SCHEME) :].split("?", 1)[0].strip("/")
             )
             with self._lock:
-                cached = self._media_ring.get(stem)
-                if cached is not None and cached.file_path.is_file():
+                if (cached := self._lookup_media_locked(stem)) is not None:
                     return cached.file_url, cached.content_sha256
             for ext in ("", ".mp4", ".png", ".jpg", ".jpeg", ".webp", ".bin"):
                 cand = (self._root / f"{stem}{ext}").resolve()
@@ -888,8 +574,7 @@ class ShmMediaStore:
             )
             stem = fid.split("?", 1)[0].strip("/")
             with self._lock:
-                cached = self._media_ring.get(stem)
-                if cached is not None and cached.file_path.is_file():
+                if (cached := self._lookup_media_locked(stem)) is not None:
                     return cached.file_url, cached.content_sha256
             furl = self.resolve_file_url(raw)
             p = file_url_to_path(furl)
@@ -901,7 +586,7 @@ class ShmMediaStore:
             return furl, sha
         if raw.startswith("file://"):
             p = file_url_to_path(raw).resolve()
-            if not self._is_allowed_local_path(p) or not p.is_file():
+            if not is_allowed_shm_path(p, self._root) or not p.is_file():
                 raise KeyError(f"unknown or disallowed local media URL {raw!r}")
             furl = p.as_uri()
             with self._lock:
@@ -915,19 +600,19 @@ class ShmMediaStore:
 
     def evict_prefix(self, prefix: str) -> int:
         """Delete staged media files whose ``media_id`` starts with ``prefix``."""
-        cleaned = self._sanitize_media_stem(prefix)
+        cleaned = sanitize_media_stem(prefix)
         removed = 0
         with self._lock:
-            drop_ids = [k for k in self._media_ring if k.startswith(cleaned)]
-            for k in drop_ids:
-                ref = self._media_ring.pop(k)
-                self._sha_by_url.pop(ref.file_url, None)
-                try:
-                    if ref.file_path.is_file():
-                        ref.file_path.unlink(missing_ok=True)
-                        removed += 1
-                except OSError:
-                    pass
+            for mapping in (self._media_ring, self._pinned_media):
+                for k in [key for key in mapping if key.startswith(cleaned)]:
+                    ref = mapping.pop(k)
+                    self._sha_by_url.pop(ref.file_url, None)
+                    try:
+                        if ref.file_path.is_file():
+                            ref.file_path.unlink(missing_ok=True)
+                            removed += 1
+                    except OSError:
+                        pass
             if self._root.is_dir():
                 for entry in sorted(self._root.iterdir()):
                     if entry.is_file() and entry.name.startswith(cleaned):
@@ -944,3 +629,21 @@ class ShmMediaStore:
 def get_default_shm_store() -> ShmMediaStore:
     """Return a ``ShmMediaStore`` using ``RUAINFER_SHM_MEDIA_ROOT`` or ``/dev/shm/ruainfer/media``."""
     return ShmMediaStore()
+
+
+__all__ = [
+    "DEFAULT_SHM_MEDIA_ROOT",
+    "FRAME_REF_SCHEME",
+    "MEDIA_REF_SCHEME",
+    "SHM_MEDIA_ROOT_ENV",
+    "SHM_URI_SCHEME",
+    "ShmFrameRef",
+    "ShmMediaRef",
+    "ShmMediaStore",
+    "get_default_shm_store",
+    "is_pinned_media",
+    "is_shm_media_uri",
+    "parse_frame_ref",
+    "parse_frame_uri_options",
+    "validate_frame_id",
+]

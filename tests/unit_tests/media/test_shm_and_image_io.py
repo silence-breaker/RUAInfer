@@ -202,3 +202,36 @@ def test_grounder_client_default_mode_is_manipulation() -> None:
         assert res.found is True
         assert res.extra.get("mode") == "manipulation"
     assert seen_modes == ["manipulation"]
+
+
+def test_shm_store_pins_static_target_across_ring_eviction(tmp_path: Path) -> None:
+    """Static/reference media remains resolvable after dynamic ring eviction."""
+    store = ShmMediaStore(tmp_path, max_ring_items=4)
+    target_ref = store.put_media_bytes(
+        "img-s1-target",
+        b"STATIC_TARGET_PNG",
+        media_type="image/png",
+        camera="target",
+        seq=1,
+        meta={"static": True, "camera": "target"},
+    )
+    dyn_refs = [
+        store.put_media_bytes(
+            f"img-s{i + 2}-scene_cam",
+            f"DYNAMIC_FRAME_{i}".encode(),
+            media_type="image/png",
+            camera="scene_cam",
+            seq=i + 2,
+            meta={"camera": "scene_cam"},
+        )
+        for i in range(12)
+    ]
+
+    assert not dyn_refs[0].file_path.is_file()
+    assert dyn_refs[-1].file_path.is_file()
+    assert target_ref.file_path.is_file()
+    url1, sha1 = store.resolve_media_uri(target_ref.file_url)
+    url2, sha2 = store.resolve_media_uri(target_ref.ruainfer_uri)
+    assert url1 == target_ref.file_url
+    assert url2 == target_ref.file_url
+    assert sha1 == target_ref.content_sha256 == sha2

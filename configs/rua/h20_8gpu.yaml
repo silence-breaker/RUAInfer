@@ -6,7 +6,7 @@ gateway:
   port: 8080
   enable_control_shim: true
   proxy_openai_roles: true
-  max_media_ring_items: 256
+  max_media_ring_items: 2048
 
 endpoints:
   planner:
